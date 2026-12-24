@@ -32,8 +32,8 @@ jobs:
                   applicationId 'com.emanz.downloader'
                   minSdk 24
                   targetSdk 29
-                  versionCode 3
-                  versionName '3.0'
+                  versionCode 4
+                  versionName '4.0'
                   ndk { abiFilters 'arm64-v8a', 'armeabi-v7a' }
               }
               compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
@@ -162,6 +162,7 @@ jobs:
                       ConnectivityManager cm = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
                       if (wifiOnly && cm.isActiveNetworkMetered()) { send("wifi", 0, ""); return; }
                       init();
+                      autoUpdate();
                       File dir = new File(Environment.getExternalStoragePublicDirectory(
                           Environment.DIRECTORY_DOWNLOADS), "EmanzDownloader");
                       dir.mkdirs();
@@ -177,7 +178,12 @@ jobs:
                           r.addOption("-S", "res:" + q + ",vcodec:h264,acodec:aac");
                           r.addOption("--merge-output-format", "mp4");
                       }
-                      execute(r);
+                      try { execute(r); }
+                      catch (java.lang.reflect.InvocationTargetException e) {
+                          if (!String.valueOf(e.getCause().getMessage()).contains("not a bot")) throw e;
+                          r.addOption("--extractor-args", "youtube:player_client=android_vr");
+                          execute(r);
+                      }
                       File[] files = dir.listFiles();
                       if (files != null) for (File f : files)
                           MediaScannerConnection.scanFile(this, new String[]{f.getAbsolutePath()}, null, null);
@@ -185,7 +191,33 @@ jobs:
                   });
               }
 
-              // Picks the library's execute() method that accepts a progress callback
+                  // Updates the engine by itself, at most once a day
+              private void autoUpdate() {
+                  android.content.SharedPreferences p = getSharedPreferences("emanz", MODE_PRIVATE);
+                  if (System.currentTimeMillis() - p.getLong("updated", 0) < 86400000L) return;
+                  send("updating", 0, "");
+                  try {
+                      Object channel = Class.forName("com.yausername.youtubedl_android.YoutubeDL$UpdateChannel$NIGHTLY")
+                          .getField("INSTANCE").get(null);
+                      for (Method m : YoutubeDL.class.getMethods())
+                          if (m.getName().equals("updateYoutubeDL") && m.getParameterCount() == 2) {
+                              m.invoke(YoutubeDL.getInstance(), getApplication(), channel);
+                              p.edit().putLong("updated", System.currentTimeMillis()).apply();
+                              break;
+                          }
+                  } catch (Exception e) {
+                      android.util.Log.w("emanz", "update failed", e);
+                  }
+                  send("start", 0, "");
+              }
+
+              @Override public void onBackPressed() {
+                  web.evaluateJavascript("goBack()", r -> {
+                      if (!"true".equals(r)) MainActivity.super.onBackPressed();
+                  });
+              }
+
+          // Picks the library's execute() method that accepts a progress callback
               private void execute(YoutubeDLRequest r) throws Exception {
                   Function3<Float, Long, String, Unit> progress = (p, eta, line) -> {
                       if (p >= 0) send("progress", Math.min(100, Math.round(p)), "");
@@ -275,8 +307,8 @@ jobs:
             <label><span data-t="def"></span><select id="def"></select></label>
             <label><span data-t="wifi"></span><input type="checkbox" id="wifi"></label>
             <label><span data-t="auto"></span><input type="checkbox" id="auto"></label>
-            <section><button class="w" id="up" data-t="up"></button><small id="upmsg"></small></section>
-            <section><small data-t="folder"></small><small>Download/EmanzDownloader</small><small>Emanz Downloader 3.0</small></section>
+            <section hidden><button class="w" id="up" data-t="up"></button><small id="upmsg"></small></section>
+            <section><small data-t="folder"></small><small>Download/EmanzDownloader</small><small>Emanz Downloader 4.0</small></section>
           </main>
           <script>
           const T={en:{set:"Settings",back:"Back",hint:"Paste video link here",paste:"Paste link",go:"Download",lang:"Language",dark:"Dark mode",def:"Default quality",wifi:"Download on Wi-Fi only",auto:"Paste link automatically",up:"Update download engine",folder:"Files are saved in",ready:"Ready",bad:"Paste a full link first.",start:"Preparing…",progress:"Downloading",done:"Download complete",updated:"Engine updated",fail:"Failed",nowifi:"Connect to Wi-Fi first."},
@@ -285,10 +317,11 @@ jobs:
           const S=Object.assign({lang:"en",dark:true,def:"360",wifi:false,auto:false},JSON.parse(localStorage.s||"{}"));
           let q=S.def,last=["ready",0,""],t;
           function status(c,p,d){last=[c,p,d];$("bar").value=p;
+            if(c==="fail"&&d.includes("not a bot")){c="bot";d=""}
             const m=c==="wifi"?t.nowifi:t[c];
             $("msg").textContent=c==="progress"?m+" "+p+"%":m+(d?": "+d.slice(0,200):"");
             $("upmsg").textContent=c==="updated"||c==="fail"?$("msg").textContent:"";
-            $("go").disabled=$("up").disabled=c==="start"||c==="progress"}
+            $("go").disabled=$("up").disabled=c==="start"||c==="progress"||c==="updating"}
           function draw(){t=T[S.lang];document.documentElement.lang=S.lang;document.body.dir=S.lang==="ur"?"rtl":"ltr";
             document.body.className=S.dark?"dark":"";
             document.querySelectorAll("[data-t]").forEach(e=>e.textContent=t[e.dataset.t]);
@@ -329,6 +362,9 @@ jobs:
           $("open").onclick=()=>App.openDownloads();
           $("clear").onclick=()=>{H=[];localStorage.h="[]";history_()};
           $("lang").addEventListener("change",history_);
+          Object.assign(T.en,{updating:"Updating engine, please wait…",bot:"YouTube blocked this connection. Turn flight mode on and off, or switch between Wi-Fi and mobile data, then try again."});
+          Object.assign(T.ur,{updating:"انجن اپڈیٹ ہو رہا ہے…",bot:"یوٹیوب نے یہ کنکشن روک دیا ہے۔ فلائٹ موڈ آن آف کریں یا وائی فائی/موبائل ڈیٹا بدل کر دوبارہ کوشش کریں۔"});
+          function goBack(){if($("set").hidden)return false;$("nav").click();return true}
           takeShared();history_();site();
           draw();if(S.auto)setTimeout(paste,600);
           </script></body></html>
