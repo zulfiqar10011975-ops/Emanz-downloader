@@ -32,8 +32,8 @@ jobs:
                   applicationId 'com.emanz.downloader'
                   minSdk 24
                   targetSdk 29
-                  versionCode 4
-                  versionName '4.0'
+                  versionCode 6
+                  versionName '6.0'
                   ndk { abiFilters 'arm64-v8a', 'armeabi-v7a' }
               }
               compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
@@ -157,15 +157,59 @@ jobs:
                   });
               }
 
-              @JavascriptInterface public void download(String url, String q, boolean wifiOnly) {
+              @JavascriptInterface public void download(String url, String q, boolean wifiOnly, boolean playlist) {
                   run(() -> {
                       ConnectivityManager cm = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
                       if (wifiOnly && cm.isActiveNetworkMetered()) { send("wifi", 0, ""); return; }
-                      init();
-                      autoUpdate();
-                      File dir = new File(Environment.getExternalStoragePublicDirectory(
-                          Environment.DIRECTORY_DOWNLOADS), "EmanzDownloader");
-                      dir.mkdirs();
+                      runOnUiThread(() -> web.setKeepScreenOn(true));
+                      try {
+                          init();
+                          autoUpdate();
+                          File dir = new File(Environment.getExternalStoragePublicDirectory(
+                              Environment.DIRECTORY_DOWNLOADS), "EmanzDownloader");
+                          dir.mkdirs();
+                          java.util.List<String> links = new java.util.ArrayList<>();
+                          if (playlist) {
+                              send("reading", 0, "");
+                              YoutubeDLRequest list = new YoutubeDLRequest(url);
+                              list.addOption("--yes-playlist");
+                              list.addOption("--flat-playlist");
+                              list.addOption("--playlist-end", "200");
+                              list.addOption("--print", "%(url)s");
+                              Object res = execute(list);
+                              String out = (String) res.getClass().getMethod("getOut").invoke(res);
+                              for (String line : out.split("\n"))
+                                  if (line.trim().startsWith("http")) links.add(line.trim());
+                          }
+                          if (links.isEmpty()) links.add(url);
+                          else send("list", 0, android.text.TextUtils.join("\n", links));
+                          int ok = 0;
+                          Exception last = null;
+                          for (int i = 0; i < links.size(); i++) {
+                              send("item", 0, (i + 1) + "/" + links.size());
+                              try {
+                                  one(links.get(i), q, dir);
+                                  ok++;
+                              } catch (Exception e) { last = e; }
+                          }
+                          File[] files = dir.listFiles();
+                          if (files != null) for (File f : files)
+                              MediaScannerConnection.scanFile(this, new String[]{f.getAbsolutePath()}, null, null);
+                          if (ok == 0 && last != null) throw last;
+                          send("done", 100, links.size() > 1 ? ok + "/" + links.size() : "");
+                      } finally {
+                          runOnUiThread(() -> web.setKeepScreenOn(false));
+                      }
+                  });
+              }
+
+              // Tries one video up to 10 times, starting with the method that worked last time
+              private void one(String url, String q, File dir) throws Exception {
+                  String[] clients = {"default", "android_vr", "tv", "web_safari", "mweb"};
+                  android.content.SharedPreferences p = getSharedPreferences("emanz", MODE_PRIVATE);
+                  int start = p.getInt("client", 0);
+                  for (int n = 0; ; n++) {
+                      int c = (start + n) % clients.length;
                       YoutubeDLRequest r = new YoutubeDLRequest(url);
                       r.addOption("--no-playlist");
                       r.addOption("--no-mtime");
@@ -178,20 +222,20 @@ jobs:
                           r.addOption("-S", "res:" + q + ",vcodec:h264,acodec:aac");
                           r.addOption("--merge-output-format", "mp4");
                       }
-                      try { execute(r); }
-                      catch (java.lang.reflect.InvocationTargetException e) {
-                          if (!String.valueOf(e.getCause().getMessage()).contains("not a bot")) throw e;
-                          r.addOption("--extractor-args", "youtube:player_client=android_vr");
+                      if (c > 0) r.addOption("--extractor-args", "youtube:player_client=" + clients[c]);
+                      try {
                           execute(r);
+                          p.edit().putInt("client", c).apply();
+                          return;
+                      } catch (Exception e) {
+                          if (n == 9) throw e;
+                          send("retry", 0, (n + 2) + "/10");
+                          Thread.sleep(3000);
                       }
-                      File[] files = dir.listFiles();
-                      if (files != null) for (File f : files)
-                          MediaScannerConnection.scanFile(this, new String[]{f.getAbsolutePath()}, null, null);
-                      send("done", 100, "");
-                  });
+                  }
               }
 
-                  // Updates the engine by itself, at most once a day
+              // Updates the engine by itself, at most once a day
               private void autoUpdate() {
                   android.content.SharedPreferences p = getSharedPreferences("emanz", MODE_PRIVATE);
                   if (System.currentTimeMillis() - p.getLong("updated", 0) < 86400000L) return;
@@ -217,10 +261,63 @@ jobs:
                   });
               }
 
+              private File folder() {
+                  return new File(Environment.getExternalStoragePublicDirectory(
+                      Environment.DIRECTORY_DOWNLOADS), "EmanzDownloader");
+              }
+
+              @JavascriptInterface public String files() {
+                  org.json.JSONArray list = new org.json.JSONArray();
+                  File[] all = folder().listFiles();
+                  if (all == null) return "[]";
+                  java.util.Arrays.sort(all, (x, y) -> Long.compare(y.lastModified(), x.lastModified()));
+                  for (File f : all) {
+                      if (!f.getName().matches("(?i).*\\.(mp4|mkv|webm|mp3|m4a)$")) continue;
+                      try {
+                          list.put(new JSONObject().put("n", f.getName()).put("s", f.length()).put("d", f.lastModified()));
+                      } catch (org.json.JSONException ignored) { }
+                  }
+                  return list.toString();
+              }
+
+              @JavascriptInterface public String thumb(String name) {
+                  android.graphics.Bitmap b = android.media.ThumbnailUtils.createVideoThumbnail(
+                      new File(folder(), name).getPath(), android.provider.MediaStore.Video.Thumbnails.MICRO_KIND);
+                  if (b == null) return "";
+                  java.io.ByteArrayOutputStream o = new java.io.ByteArrayOutputStream();
+                  b.compress(android.graphics.Bitmap.CompressFormat.JPEG, 80, o);
+                  return "data:image/jpeg;base64," + android.util.Base64.encodeToString(o.toByteArray(), android.util.Base64.NO_WRAP);
+              }
+
+              // share = false plays the file, share = true sends it to another app
+              @JavascriptInterface public void open(String name, boolean share) {
+                  MediaScannerConnection.scanFile(this, new String[]{new File(folder(), name).getPath()}, null, (path, uri) -> {
+                      if (uri == null) return;
+                      String type = name.endsWith(".mp3") || name.endsWith(".m4a") ? "audio/*" : "video/*";
+                      android.content.Intent i = new android.content.Intent();
+                      if (share) {
+                          i.setAction(android.content.Intent.ACTION_SEND).setType(type)
+                              .putExtra(android.content.Intent.EXTRA_STREAM, uri);
+                      } else {
+                          i.setAction(android.content.Intent.ACTION_VIEW).setDataAndType(uri, type);
+                      }
+                      i.addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                      startActivity(android.content.Intent.createChooser(i, name));
+                  });
+              }
+
+              @JavascriptInterface public void remove(String name) {
+                  File f = new File(folder(), name);
+                  if (f.delete()) MediaScannerConnection.scanFile(this, new String[]{f.getPath()}, null, null);
+              }
+
           // Picks the library's execute() method that accepts a progress callback
-              private void execute(YoutubeDLRequest r) throws Exception {
+              private Object execute(YoutubeDLRequest r) throws Exception {
                   Function3<Float, Long, String, Unit> progress = (p, eta, line) -> {
-                      if (p >= 0) send("progress", Math.min(100, Math.round(p)), "");
+                      if (p >= 0) {
+                          java.util.regex.Matcher x = java.util.regex.Pattern.compile("at\\s+(\\S+/s).*ETA\\s+(\\S+)").matcher(line);
+                          send("progress", Math.min(100, Math.round(p)), x.find() ? x.group(1) + "  ⏱ " + x.group(2) : "");
+                      }
                       return Unit.INSTANCE;
                   };
                   Method best = null;
@@ -235,7 +332,7 @@ jobs:
                       else if (types[i] == boolean.class) args[i] = false;
                       else if (types[i] == Function3.class) args[i] = progress;
                   }
-                  best.invoke(YoutubeDL.getInstance(), args);
+                  return best.invoke(YoutubeDL.getInstance(), args);
               }
 
               private synchronized void run(Job job) {
@@ -244,7 +341,8 @@ jobs:
                   new Thread(() -> {
                       try { job.go(); }
                       catch (Throwable e) {
-                          Throwable c = e.getCause() != null ? e.getCause() : e;
+                          Throwable c = e;
+                          while (c.getCause() != null) c = c.getCause();
                           send("fail", 0, String.valueOf(c.getMessage()));
                       } finally { busy = false; }
                   }).start();
@@ -288,6 +386,11 @@ jobs:
           #ring{width:130px;height:130px;margin:0 auto 10px;border-radius:50%;display:grid;place-items:center;background:conic-gradient(#ff2e93,#ffd60a,#00e5ff calc(var(--p,0)*1%),var(--line) 0)}
           #ring b{width:104px;height:104px;border-radius:50%;background:var(--card);display:grid;place-items:center;font-size:26px}
           #bar{display:none}
+          #close,#find{margin-bottom:10px;background:#00e5ff}#find{background:var(--card)}
+          .f{background:var(--card);border-radius:14px;padding:10px;margin-bottom:10px;overflow-wrap:anywhere;box-shadow:0 0 12px #7c4dff44}
+          .f img{width:96px;height:72px;object-fit:cover;border-radius:8px;float:left;margin-right:10px}
+          .f div{clear:both;display:flex;gap:8px;padding-top:8px}.f button{flex:1;padding:8px}
+          #links{max-height:140px;overflow:auto;font-size:12px}#item{font-size:20px}
           #hist button{width:100%;margin-top:8px;background:#8fd3ff;text-align:start;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
           .c{position:fixed;top:-12px;width:9px;height:14px;pointer-events:none;animation:fall 2.2s ease-in forwards}
           @keyframes fall{to{transform:translateY(105vh) rotate(720deg)}}
@@ -296,11 +399,12 @@ jobs:
           <header><h1>Emanz Downloader</h1><button id="nav"></button></header>
           <main id="home">
             <section><small id="site"></small><input id="url" type="url"><button class="w" id="paste" data-t="paste"></button>
-              <div class="g" id="q"></div><button class="w" id="go" data-t="go"></button></section>
-            <section><div id="ring"><b id="num">0%</b></div><progress id="bar" max="100" value="0"></progress><small id="msg"></small></section>
+              <div class="g" id="q"></div><label><span data-t="pl"></span><input type="checkbox" id="pl"></label><button class="w" id="go" data-t="go"></button></section>
+            <section><div id="ring"><b id="num">0%</b></div><progress id="bar" max="100" value="0"></progress><small id="item"></small><small id="msg"></small><small id="links"></small></section>
               <section><button class="w" id="open" data-t="open"></button></section>
               <section><small id="count"></small><div id="hist"></div><button class="w" id="clear" data-t="clear"></button></section>
           </main>
+          <main id="files" hidden><button class="w" id="close" data-t="back"></button><input id="find" type="url"><div class="g" id="tabs"></div><div id="list"></div></main>
           <main id="set" hidden>
             <label><span data-t="lang"></span><select id="lang"><option value="en">English</option><option value="ur">اردو</option></select></label>
             <label><span data-t="dark"></span><input type="checkbox" id="dark"></label>
@@ -308,7 +412,7 @@ jobs:
             <label><span data-t="wifi"></span><input type="checkbox" id="wifi"></label>
             <label><span data-t="auto"></span><input type="checkbox" id="auto"></label>
             <section hidden><button class="w" id="up" data-t="up"></button><small id="upmsg"></small></section>
-            <section><small data-t="folder"></small><small>Download/EmanzDownloader</small><small>Emanz Downloader 4.0</small></section>
+            <section><small data-t="folder"></small><small>Download/EmanzDownloader</small><small>Emanz Downloader 6.0</small></section>
           </main>
           <script>
           const T={en:{set:"Settings",back:"Back",hint:"Paste video link here",paste:"Paste link",go:"Download",lang:"Language",dark:"Dark mode",def:"Default quality",wifi:"Download on Wi-Fi only",auto:"Paste link automatically",up:"Update download engine",folder:"Files are saved in",ready:"Ready",bad:"Paste a full link first.",start:"Preparing…",progress:"Downloading",done:"Download complete",updated:"Engine updated",fail:"Failed",nowifi:"Connect to Wi-Fi first."},
@@ -321,7 +425,7 @@ jobs:
             const m=c==="wifi"?t.nowifi:t[c];
             $("msg").textContent=c==="progress"?m+" "+p+"%":m+(d?": "+d.slice(0,200):"");
             $("upmsg").textContent=c==="updated"||c==="fail"?$("msg").textContent:"";
-            $("go").disabled=$("up").disabled=c==="start"||c==="progress"||c==="updating"}
+            $("go").disabled=$("up").disabled=["start","progress","updating","reading","retry","item","list"].includes(c)}
           function draw(){t=T[S.lang];document.documentElement.lang=S.lang;document.body.dir=S.lang==="ur"?"rtl":"ltr";
             document.body.className=S.dark?"dark":"";
             document.querySelectorAll("[data-t]").forEach(e=>e.textContent=t[e.dataset.t]);
@@ -337,7 +441,7 @@ jobs:
           $("paste").onclick=paste;
           $("go").onclick=()=>{const u=$("url").value.trim();
             if(!/^https?:\/\//.test(u))return status("bad",0,"");
-            status("start",0,"");App.download(u,q,S.wifi)};
+            status("start",0,"");$("links").textContent="";$("item").textContent="";App.download(u,q,S.wifi,$("pl").checked)};
           $("up").onclick=()=>{status("start",0,"");$("upmsg").textContent=t.start;App.update()};
           Object.assign(T.en,{open:"Open my downloads",clear:"Clear history",count:"Total downloads"});
           Object.assign(T.ur,{open:"میرے ڈاؤن لوڈز کھولیں",clear:"ہسٹری صاف کریں",count:"کل ڈاؤن لوڈ"});
@@ -356,16 +460,47 @@ jobs:
             if(c==="done"){party();navigator.vibrate&&navigator.vibrate([80,60,160]);
               if(cur){H=[cur,...H].slice(0,8);total++;localStorage.h=JSON.stringify(H);localStorage.n=total;cur=null;history_()}}}
           function takeShared(){const x=App.shared().match(/https?:\/\/\S+/);
-            if(x){$("url").value=x[0];$("set").hidden=true;$("home").hidden=false;draw();site()}}
+            if(x){$("url").value=x[0];$("set").hidden=true;$("home").hidden=false;draw();site();autoList()}}
           $("go").addEventListener("click",()=>{cur={u:$("url").value.trim(),q:q};ring(0);navigator.vibrate&&navigator.vibrate(30)});
           $("paste").addEventListener("click",site);$("url").oninput=site;
-          $("open").onclick=()=>App.openDownloads();
+          $("open").onclick=()=>{$("home").hidden=true;$("files").hidden=false;$("nav").hidden=true;scrollTo(0,0);showFiles()};
+          $("close").onclick=()=>{$("files").hidden=true;$("home").hidden=false;$("nav").hidden=false};
           $("clear").onclick=()=>{H=[];localStorage.h="[]";history_()};
           $("lang").addEventListener("change",history_);
           Object.assign(T.en,{updating:"Updating engine, please wait…",bot:"YouTube blocked this connection. Turn flight mode on and off, or switch between Wi-Fi and mobile data, then try again."});
           Object.assign(T.ur,{updating:"انجن اپڈیٹ ہو رہا ہے…",bot:"یوٹیوب نے یہ کنکشن روک دیا ہے۔ فلائٹ موڈ آن آف کریں یا وائی فائی/موبائل ڈیٹا بدل کر دوبارہ کوشش کریں۔"});
-          function goBack(){if($("set").hidden)return false;$("nav").click();return true}
-          takeShared();history_();site();
+          function goBack(){if(!$("files").hidden){$("close").click();return true}
+            if($("set").hidden)return false;$("nav").click();return true}
+          Object.assign(T.en,{pl:"Download full playlist",reading:"Reading playlist…",retry:"Trying again",item:"Video",list:"Videos found"});
+          Object.assign(T.ur,{pl:"پوری پلے لسٹ ڈاؤن لوڈ کریں",reading:"پلے لسٹ پڑھی جا رہی ہے…",retry:"دوبارہ کوشش",item:"ویڈیو",list:"ملنے والی ویڈیوز"});
+          const basic=status;
+          status=function(c,p,d){
+            if(c==="item"){$("item").textContent=T[S.lang].item+" "+d;return basic("start",0,"")}
+            if(c==="list"){$("links").innerText=d;return basic("reading",0,"")}
+            basic(c,p,d)};
+          function autoList(){$("pl").checked=/[?&]list=(?!RD)/.test($("url").value)}
+          $("url").addEventListener("input",autoList);$("paste").addEventListener("click",autoList);$("go").addEventListener("touchstart",()=>{});
+          Object.assign(T.en,{open:"My files",all:"All",vid:"Videos",mus:"Music",play:"Play",share:"Share",del:"Delete",sure:"Tap again",none:"No files yet",search:"Search files"});
+          Object.assign(T.ur,{open:"میری فائلیں",all:"سب",vid:"ویڈیوز",mus:"موسیقی",play:"چلائیں",share:"شیئر",del:"حذف کریں",sure:"دوبارہ دبائیں",none:"ابھی کوئی فائل نہیں",search:"فائل تلاش کریں"});
+          let tab="all";
+          function showFiles(){const w=T[S.lang];$("find").placeholder=w.search;$("tabs").innerHTML="";$("list").innerHTML="";
+            ["all","vid","mus"].forEach(k=>{const b=document.createElement("button");b.textContent=w[k];b.className=k===tab?"on":"";
+              b.onclick=()=>{tab=k;showFiles()};$("tabs").append(b)});
+            const audio=n=>/\.(mp3|m4a)$/i.test(n),find=$("find").value.toLowerCase();
+            const all=JSON.parse(App.files()).filter(f=>(tab==="all"||audio(f.n)===(tab==="mus"))&&f.n.toLowerCase().includes(find));
+            if(!all.length)$("list").textContent=w.none;
+            all.forEach((f,i)=>{const c=document.createElement("div");c.className="f";
+              const img=document.createElement("img"),t_=document.createElement("b"),info=document.createElement("small"),row=document.createElement("div");
+              t_.textContent=(audio(f.n)?"🎵 ":"🎬 ")+f.n;info.textContent=(f.s/1048576).toFixed(1)+" MB  |  "+new Date(f.d).toLocaleDateString();
+              if(!audio(f.n)){c.append(img);setTimeout(()=>{const u=App.thumb(f.n);u?img.src=u:img.remove()},100+i*60)}
+              const btn=(label,fn)=>{const b=document.createElement("button");b.textContent=label;b.onclick=()=>fn(b);row.append(b)};
+              btn("▶ "+w.play,()=>App.open(f.n,false));btn(w.share,()=>App.open(f.n,true));
+              btn(w.del,b=>{if(b.dataset.ok){App.remove(f.n);showFiles()}else{b.dataset.ok=1;b.textContent=w.sure}});
+              c.append(t_,info,row);$("list").append(c)})}
+          $("find").oninput=showFiles;
+          const basic2=status;
+          status=function(c,p,d){basic2(c,p,d);if(c==="progress"&&d)$("msg").textContent+="  •  "+d};
+          takeShared();history_();site();autoList();
           draw();if(S.auto)setTimeout(paste,600);
           </script></body></html>
           EOF
