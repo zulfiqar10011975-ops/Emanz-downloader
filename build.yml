@@ -1,0 +1,334 @@
+name: Build APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Create project
+        run: |
+          mkdir -p app/src/main/java/com/emanz/downloader app/src/main/assets app/src/main/res/drawable
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "Emanz"
+          include ':app'
+          EOF
+          echo "android.useAndroidX=true" > gradle.properties
+          echo "org.gradle.jvmargs=-Xmx3g" >> gradle.properties
+          echo "plugins { id 'com.android.application' version '8.7.3' apply false }" > build.gradle
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' }
+          android {
+              namespace 'com.emanz.downloader'
+              compileSdk 35
+              defaultConfig {
+                  applicationId 'com.emanz.downloader'
+                  minSdk 24
+                  targetSdk 29
+                  versionCode 3
+                  versionName '3.0'
+                  ndk { abiFilters 'arm64-v8a', 'armeabi-v7a' }
+              }
+              compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+              packaging { jniLibs { useLegacyPackaging true } }
+              lint { checkReleaseBuilds false; abortOnError false }
+          }
+          dependencies {
+              implementation platform('org.jetbrains.kotlin:kotlin-bom:2.0.21')
+              implementation 'org.jetbrains.kotlin:kotlin-stdlib'
+              implementation 'io.github.junkfood02.youtubedl-android:library:0.18.1'
+              implementation 'io.github.junkfood02.youtubedl-android:ffmpeg:0.18.1'
+          }
+          EOF
+          cat > app/src/main/res/drawable/icon.xml <<'EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="48dp" android:height="48dp" android:viewportWidth="48" android:viewportHeight="48">
+              <path android:fillColor="#4F46E5" android:pathData="M24,2a22,22 0 1,0 0.1,0z"/>
+              <path android:fillColor="#FFFFFF" android:pathData="M21,11h6v13h6l-9,10 -9,-10h6zM13,36h22v3H13z"/>
+          </vector>
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
+              <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"/>
+              <uses-permission android:name="android.permission.VIBRATE"/>
+              <application android:label="Emanz Downloader" android:icon="@drawable/icon"
+                  android:extractNativeLibs="true" android:requestLegacyExternalStorage="true">
+                  <activity android:name=".MainActivity" android:exported="true"
+                      android:launchMode="singleTask" android:configChanges="orientation|screenSize|keyboardHidden">
+                      <intent-filter><action android:name="android.intent.action.SEND"/><category android:name="android.intent.category.DEFAULT"/><data android:mimeType="text/plain"/></intent-filter>
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/emanz/downloader/MainActivity.java <<'EOF'
+          package com.emanz.downloader;
+
+          import android.app.Activity;
+          import android.content.ClipData;
+          import android.content.ClipboardManager;
+          import android.media.MediaScannerConnection;
+          import android.net.ConnectivityManager;
+          import android.os.Bundle;
+          import android.os.Environment;
+          import android.webkit.JavascriptInterface;
+          import android.webkit.WebView;
+          import com.yausername.ffmpeg.FFmpeg;
+          import com.yausername.youtubedl_android.YoutubeDL;
+          import com.yausername.youtubedl_android.YoutubeDLRequest;
+          import java.io.File;
+          import java.lang.reflect.Method;
+          import org.json.JSONObject;
+          import kotlin.Unit;
+          import kotlin.jvm.functions.Function3;
+
+          public class MainActivity extends Activity {
+              private WebView web;
+              private volatile boolean busy;
+              interface Job { void go() throws Exception; }
+
+              @Override protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  requestPermissions(new String[]{android.Manifest.permission.WRITE_EXTERNAL_STORAGE}, 1);
+                  web = new WebView(this);
+                  web.getSettings().setJavaScriptEnabled(true);
+                  web.getSettings().setDomStorageEnabled(true);
+                  web.addJavascriptInterface(this, "App");
+                  web.loadUrl("file:///android_asset/index.html");
+                  setContentView(web);
+              }
+
+              @Override protected void onNewIntent(android.content.Intent i) {
+                  super.onNewIntent(i);
+                  setIntent(i);
+                  web.evaluateJavascript("takeShared()", null);
+              }
+
+              @JavascriptInterface public String shared() {
+                  String t = getIntent().getStringExtra(android.content.Intent.EXTRA_TEXT);
+                  getIntent().removeExtra(android.content.Intent.EXTRA_TEXT);
+                  return t == null ? "" : t;
+              }
+
+              @JavascriptInterface public void openDownloads() {
+                  startActivity(new android.content.Intent(android.app.DownloadManager.ACTION_VIEW_DOWNLOADS));
+              }
+              private void send(String code, int pct, String detail) {
+                  runOnUiThread(() -> web.evaluateJavascript("fromApp('" + code + "'," + pct + ","
+                      + JSONObject.quote(detail) + ")", null));
+              }
+
+              private void init() throws Exception {
+                  YoutubeDL.getInstance().init(getApplication());
+                  FFmpeg.getInstance().init(getApplication());
+              }
+
+              @JavascriptInterface public String paste() {
+                  ClipboardManager c = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                  ClipData d = c.getPrimaryClip();
+                  if (d == null || d.getItemCount() == 0 || d.getItemAt(0).getText() == null) return "";
+                  return d.getItemAt(0).getText().toString();
+              }
+
+              @JavascriptInterface public void update() {
+                  run(() -> {
+                      init();
+                      YoutubeDL.getInstance().updateYoutubeDL(getApplication(), YoutubeDL.UpdateChannel.STABLE);
+                      send("updated", 0, "");
+                  });
+              }
+
+              @JavascriptInterface public void download(String url, String q, boolean wifiOnly) {
+                  run(() -> {
+                      ConnectivityManager cm = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+                      if (wifiOnly && cm.isActiveNetworkMetered()) { send("wifi", 0, ""); return; }
+                      init();
+                      File dir = new File(Environment.getExternalStoragePublicDirectory(
+                          Environment.DIRECTORY_DOWNLOADS), "EmanzDownloader");
+                      dir.mkdirs();
+                      YoutubeDLRequest r = new YoutubeDLRequest(url);
+                      r.addOption("--no-playlist");
+                      r.addOption("--no-mtime");
+                      r.addOption("-o", dir.getAbsolutePath() + "/%(title).60B " + q + ".%(ext)s");
+                      if (q.equals("mp3")) {
+                          r.addOption("-x");
+                          r.addOption("--audio-format", "mp3");
+                      } else {
+                          r.addOption("-f", "bv*+ba/b");
+                          r.addOption("-S", "res:" + q + ",vcodec:h264,acodec:aac");
+                          r.addOption("--merge-output-format", "mp4");
+                      }
+                      execute(r);
+                      File[] files = dir.listFiles();
+                      if (files != null) for (File f : files)
+                          MediaScannerConnection.scanFile(this, new String[]{f.getAbsolutePath()}, null, null);
+                      send("done", 100, "");
+                  });
+              }
+
+              // Picks the library's execute() method that accepts a progress callback
+              private void execute(YoutubeDLRequest r) throws Exception {
+                  Function3<Float, Long, String, Unit> progress = (p, eta, line) -> {
+                      if (p >= 0) send("progress", Math.min(100, Math.round(p)), "");
+                      return Unit.INSTANCE;
+                  };
+                  Method best = null;
+                  for (Method m : YoutubeDL.class.getMethods())
+                      if (m.getName().equals("execute")
+                          && (best == null || m.getParameterCount() > best.getParameterCount())) best = m;
+                  Class<?>[] types = best.getParameterTypes();
+                  Object[] args = new Object[types.length];
+                  for (int i = 0; i < types.length; i++) {
+                      if (types[i] == YoutubeDLRequest.class) args[i] = r;
+                      else if (types[i] == String.class) args[i] = "emanz";
+                      else if (types[i] == boolean.class) args[i] = false;
+                      else if (types[i] == Function3.class) args[i] = progress;
+                  }
+                  best.invoke(YoutubeDL.getInstance(), args);
+              }
+
+              private synchronized void run(Job job) {
+                  if (busy) return;
+                  busy = true;
+                  new Thread(() -> {
+                      try { job.go(); }
+                      catch (Throwable e) {
+                          Throwable c = e.getCause() != null ? e.getCause() : e;
+                          send("fail", 0, String.valueOf(c.getMessage()));
+                      } finally { busy = false; }
+                  }).start();
+              }
+          }
+          EOF
+          cat > app/src/main/assets/index.html <<'EOF'
+          <!doctype html><html><head><meta charset="utf-8">
+          <meta name="viewport" content="width=device-width,initial-scale=1">
+          <style>
+          :root{--bg:#F4F5FA;--card:#fff;--ink:#171A2E;--soft:#667;--line:#DDE0EC;--brand:#4F46E5}
+          .dark{--bg:#0F1120;--card:#1A1D30;--ink:#F1F2FA;--soft:#A5A9C0;--line:#31354F;--brand:#7C74FF}
+          *{box-sizing:border-box}
+          body{margin:0;min-height:100vh;padding:20px 16px;font:16px sans-serif;background:var(--bg);color:var(--ink)}
+          header{display:flex;justify-content:space-between;align-items:center;margin-bottom:18px}
+          h1{font-size:22px;margin:0}
+          section,label{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:16px;margin-bottom:14px}
+          label{display:flex;justify-content:space-between;align-items:center;gap:12px}
+          input[type=url],select,button{font:inherit;color:var(--ink);background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px}
+          input[type=url]{width:100%;margin-bottom:10px}
+          input[type=checkbox]{width:22px;height:22px;accent-color:var(--brand)}
+          .g{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:14px 0}
+          button.on,#go{background:var(--brand);border-color:var(--brand);color:#fff}
+          .w{width:100%}button:disabled{opacity:.5}
+          progress{width:100%;height:12px;accent-color:var(--brand)}
+          small{color:var(--soft);display:block;text-align:center;overflow-wrap:anywhere}
+          [hidden]{display:none!important}
+          .dark{--bg:#090720;--card:#17123a;--line:#4b3aa8}
+          body{background-image:radial-gradient(circle at 0 0,#ff2e9355,transparent 45%),radial-gradient(circle at 100% 40%,#00e5ff44,transparent 45%),radial-gradient(circle at 20% 100%,#b6ff0033,transparent 45%);background-attachment:fixed}
+          h1{font-size:24px;background:linear-gradient(90deg,#ff2e93,#ff9f1c,#00c2ff,#ff2e93);background-size:300%;-webkit-background-clip:text;color:transparent;animation:flow 6s linear infinite}
+          @keyframes flow{to{background-position:300%}}
+          section,label{box-shadow:0 0 16px #7c4dff33}
+          button{font-weight:bold;color:#10102a!important;border:0!important;border-radius:14px;background:#ffd60a}
+          button:active{transform:scale(.94)}
+          #paste{background:#00e5ff}#go{background:linear-gradient(90deg,#ff2e93,#ff9f1c);font-size:21px;padding:16px;box-shadow:0 0 22px #ff2e93aa}
+          #nav{background:#b6ff00}#up{background:#c79bff}#open{background:#3dffa8}#clear{background:#ff7b7b}
+          .g button:nth-child(1){background:#ff6ec7}.g button:nth-child(2){background:#00e5ff}.g button:nth-child(3){background:#b6ff00}
+          .g button:nth-child(4){background:#ffd60a}.g button:nth-child(5){background:#ff9f1c}.g button:nth-child(6){background:#c79bff}
+          .g button{opacity:.65}.g button.on{opacity:1;outline:3px solid var(--ink);box-shadow:0 0 18px #00e5ff}
+          #site{margin:0 0 10px;font-size:18px}
+          #ring{width:130px;height:130px;margin:0 auto 10px;border-radius:50%;display:grid;place-items:center;background:conic-gradient(#ff2e93,#ffd60a,#00e5ff calc(var(--p,0)*1%),var(--line) 0)}
+          #ring b{width:104px;height:104px;border-radius:50%;background:var(--card);display:grid;place-items:center;font-size:26px}
+          #bar{display:none}
+          #hist button{width:100%;margin-top:8px;background:#8fd3ff;text-align:start;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+          .c{position:fixed;top:-12px;width:9px;height:14px;pointer-events:none;animation:fall 2.2s ease-in forwards}
+          @keyframes fall{to{transform:translateY(105vh) rotate(720deg)}}
+          @media (prefers-reduced-motion:reduce){*{animation:none!important}.c{display:none}}
+          </style></head><body>
+          <header><h1>Emanz Downloader</h1><button id="nav"></button></header>
+          <main id="home">
+            <section><small id="site"></small><input id="url" type="url"><button class="w" id="paste" data-t="paste"></button>
+              <div class="g" id="q"></div><button class="w" id="go" data-t="go"></button></section>
+            <section><div id="ring"><b id="num">0%</b></div><progress id="bar" max="100" value="0"></progress><small id="msg"></small></section>
+              <section><button class="w" id="open" data-t="open"></button></section>
+              <section><small id="count"></small><div id="hist"></div><button class="w" id="clear" data-t="clear"></button></section>
+          </main>
+          <main id="set" hidden>
+            <label><span data-t="lang"></span><select id="lang"><option value="en">English</option><option value="ur">اردو</option></select></label>
+            <label><span data-t="dark"></span><input type="checkbox" id="dark"></label>
+            <label><span data-t="def"></span><select id="def"></select></label>
+            <label><span data-t="wifi"></span><input type="checkbox" id="wifi"></label>
+            <label><span data-t="auto"></span><input type="checkbox" id="auto"></label>
+            <section><button class="w" id="up" data-t="up"></button><small id="upmsg"></small></section>
+            <section><small data-t="folder"></small><small>Download/EmanzDownloader</small><small>Emanz Downloader 3.0</small></section>
+          </main>
+          <script>
+          const T={en:{set:"Settings",back:"Back",hint:"Paste video link here",paste:"Paste link",go:"Download",lang:"Language",dark:"Dark mode",def:"Default quality",wifi:"Download on Wi-Fi only",auto:"Paste link automatically",up:"Update download engine",folder:"Files are saved in",ready:"Ready",bad:"Paste a full link first.",start:"Preparing…",progress:"Downloading",done:"Download complete",updated:"Engine updated",fail:"Failed",nowifi:"Connect to Wi-Fi first."},
+          ur:{set:"ترتیبات",back:"واپس",hint:"ویڈیو کا لنک یہاں ڈالیں",paste:"لنک پیسٹ کریں",go:"ڈاؤن لوڈ کریں",lang:"زبان",dark:"ڈارک موڈ",def:"پہلے سے منتخب کوالٹی",wifi:"صرف وائی فائی پر ڈاؤن لوڈ",auto:"لنک خود پیسٹ کریں",up:"ڈاؤن لوڈ انجن اپڈیٹ کریں",folder:"فائلیں یہاں محفوظ ہوتی ہیں",ready:"تیار",bad:"پہلے پورا لنک ڈالیں۔",start:"تیاری ہو رہی ہے…",progress:"ڈاؤن لوڈ ہو رہا ہے",done:"ڈاؤن لوڈ مکمل",updated:"انجن اپڈیٹ ہو گیا",fail:"ناکام",nowifi:"پہلے وائی فائی سے جڑیں۔"}};
+          const $=i=>document.getElementById(i),Q=["mp3","144","360","480","720","1080"],name=v=>v==="mp3"?"MP3":v+"p";
+          const S=Object.assign({lang:"en",dark:true,def:"360",wifi:false,auto:false},JSON.parse(localStorage.s||"{}"));
+          let q=S.def,last=["ready",0,""],t;
+          function status(c,p,d){last=[c,p,d];$("bar").value=p;
+            const m=c==="wifi"?t.nowifi:t[c];
+            $("msg").textContent=c==="progress"?m+" "+p+"%":m+(d?": "+d.slice(0,200):"");
+            $("upmsg").textContent=c==="updated"||c==="fail"?$("msg").textContent:"";
+            $("go").disabled=$("up").disabled=c==="start"||c==="progress"}
+          function draw(){t=T[S.lang];document.documentElement.lang=S.lang;document.body.dir=S.lang==="ur"?"rtl":"ltr";
+            document.body.className=S.dark?"dark":"";
+            document.querySelectorAll("[data-t]").forEach(e=>e.textContent=t[e.dataset.t]);
+            $("url").placeholder=t.hint;$("nav").textContent=$("set").hidden?t.set:t.back;
+            [...$("q").children].forEach(b=>b.className=b.value===q?"on":"");status(...last)}
+          Q.forEach(v=>{const b=document.createElement("button");b.value=v;b.textContent=name(v);
+            b.onclick=()=>{q=v;draw()};$("q").append(b);$("def").add(new Option(name(v),v))});
+          ["lang","def","dark","wifi","auto"].forEach(k=>{const e=$(k),c=e.type==="checkbox";
+            e[c?"checked":"value"]=S[k];
+            e.onchange=()=>{S[k]=c?e.checked:e.value;if(k==="def")q=S.def;localStorage.s=JSON.stringify(S);draw()}});
+          $("nav").onclick=()=>{$("set").hidden=!$("set").hidden;$("home").hidden=!$("home").hidden;draw()};
+          const paste=()=>{const x=App.paste().match(/https?:\/\/\S+/);if(x)$("url").value=x[0]};
+          $("paste").onclick=paste;
+          $("go").onclick=()=>{const u=$("url").value.trim();
+            if(!/^https?:\/\//.test(u))return status("bad",0,"");
+            status("start",0,"");App.download(u,q,S.wifi)};
+          $("up").onclick=()=>{status("start",0,"");$("upmsg").textContent=t.start;App.update()};
+          Object.assign(T.en,{open:"Open my downloads",clear:"Clear history",count:"Total downloads"});
+          Object.assign(T.ur,{open:"میرے ڈاؤن لوڈز کھولیں",clear:"ہسٹری صاف کریں",count:"کل ڈاؤن لوڈ"});
+          let H=JSON.parse(localStorage.h||"[]"),total=+(localStorage.n||0),cur=null;
+          function ring(p){$("ring").style.setProperty("--p",p);$("num").textContent=p+"%"}
+          function history_(){$("count").textContent=(T[S.lang].count||"")+": "+total;$("hist").innerHTML="";
+            H.forEach(h=>{const b=document.createElement("button");b.textContent=name(h.q)+"  "+h.u;
+              b.onclick=()=>{$("url").value=h.u;q=h.q;draw();site();scrollTo(0,0)};$("hist").append(b)})}
+          function site(){const u=$("url").value;
+            $("site").textContent=/youtu/.test(u)?"▶️ YouTube":/tiktok/.test(u)?"🎵 TikTok":/facebook|fb\.watch/.test(u)?"📘 Facebook":/instagram/.test(u)?"📸 Instagram":u?"🌐 Web":"🚀"}
+          function party(){const C=["#ff2e93","#ffd60a","#00e5ff","#b6ff00","#c79bff"];
+            for(let i=0;i<60;i++){const e=document.createElement("i");e.className="c";
+              e.style.cssText="left:"+Math.random()*100+"%;background:"+C[i%5]+";animation-delay:"+Math.random()+"s";
+              document.body.append(e);setTimeout(()=>e.remove(),3500)}}
+          function fromApp(c,p,d){status(c,p,d);ring(p);
+            if(c==="done"){party();navigator.vibrate&&navigator.vibrate([80,60,160]);
+              if(cur){H=[cur,...H].slice(0,8);total++;localStorage.h=JSON.stringify(H);localStorage.n=total;cur=null;history_()}}}
+          function takeShared(){const x=App.shared().match(/https?:\/\/\S+/);
+            if(x){$("url").value=x[0];$("set").hidden=true;$("home").hidden=false;draw();site()}}
+          $("go").addEventListener("click",()=>{cur={u:$("url").value.trim(),q:q};ring(0);navigator.vibrate&&navigator.vibrate(30)});
+          $("paste").addEventListener("click",site);$("url").oninput=site;
+          $("open").onclick=()=>App.openDownloads();
+          $("clear").onclick=()=>{H=[];localStorage.h="[]";history_()};
+          $("lang").addEventListener("change",history_);
+          takeShared();history_();site();
+          draw();if(S.auto)setTimeout(paste,600);
+          </script></body></html>
+          EOF
+      - name: Build APK
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: EmanzDownloader-APK
+          path: app/build/outputs/apk/debug/*.apk
